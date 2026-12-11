@@ -36,15 +36,67 @@ def norm(value):
     value = ''.join(c for c in value if not unicodedata.combining(c))
     return ' '.join(re.findall(r'[^\W_]+', value, re.UNICODE))
 
+def distance(a,b):
+    # Optimal string alignment: insertions, deletions, substitutions and adjacent swaps.
+    d=[[i+j if i==0 or j==0 else 0 for j in range(len(b)+1)] for i in range(len(a)+1)]
+    for i in range(1,len(a)+1):
+        for j in range(1,len(b)+1):
+            d[i][j]=min(d[i-1][j]+1,d[i][j-1]+1,d[i-1][j-1]+(a[i-1]!=b[j-1]))
+            if i>1 and j>1 and a[i-1]==b[j-2] and a[i-2]==b[j-1]:
+                d[i][j]=min(d[i][j],d[i-2][j-2]+1)
+    return d[-1][-1]
+
+def grade(texts,tastes):
+    variants=[{norm(x) for x in [t['flavor']]+t['aliases'] if norm(x)} for t in tastes]
+    entries=[{'text':x,'target':None,'status':'empty' if not norm(x) else 'wrong'} for x in texts]
+    used=set()
+    # Reserve exact matches before considering spelling variants.
+    for i,x in enumerate(texts):
+        n=norm(x)
+        if not n: continue
+        hits=[j for j,v in enumerate(variants) if n in v]
+        if len(hits)==1:
+            j=hits[0]
+            if j not in used: entries[i].update(target=j,status='exact'); used.add(j)
+            else: entries[i]['status']='duplicate'
+        elif len(hits)>1: entries[i]['status']='review'
+    for i,x in enumerate(texts):
+        if entries[i]['status']!='wrong': continue
+        n=norm(x)
+        distances=[min((distance(n,v) for v in group),default=1000) for group in variants]
+        best=min(distances,default=1000)
+        hits=[j for j,d in enumerate(distances) if d==best]
+        # Very short words are never auto-corrected. A unique close variant may score.
+        if len(n)>=5 and best==1 and len(hits)==1 and hits[0] not in used:
+            j=hits[0]; entries[i].update(target=j,status='spelling'); used.add(j)
+        elif best<=2 or (len(n)>=8 and best/len(n)<=0.30):
+            entries[i]['status']='review'
+    return entries
+
+def points(a):
+    if 'entries' in a:
+        return len({x['target'] for x in a['entries'] if x.get('target') is not None})
+    return int(a.get('correct',False))
+
+def migrate(data):
+    for r in data['rounds']:
+        if 'tastes' not in r:
+            r['tastes']=[{'flavor':r.pop('flavor',''),'aliases':r.pop('aliases',[])}]
+    for player in data['players'].values():
+        for key,a in player['answers'].items():
+            if 'entries' not in a:
+                a['entries']=[{'text':a.get('text',''),'target':0 if a.get('correct') else None,'status':'exact' if a.get('correct') else 'wrong'}]
+    return data
+
 def fresh(rounds=None):
     return {'game': secrets.token_hex(8), 'phase':'lobby', 'round': -1,
-            'rounds': rounds or [{'flavor':'','aliases':[]} for _ in range(5)], 'players':{}}
+            'rounds': rounds or [{'tastes':[{'flavor':'','aliases':[]}]} for _ in range(5)], 'players':{}}
 
 def load():
     try:
         data = json.loads(STATE_FILE.read_text(encoding='utf-8'))
         if data.get('phase') in ('lobby','open','review','reveal','finished') and isinstance(data['players'],dict) and isinstance(data['rounds'],list) and data['rounds']:
-            return data
+            return migrate(data)
     except (OSError, ValueError, KeyError, TypeError):
         pass
     return fresh()
@@ -82,7 +134,7 @@ def published_count():
     return STATE['round'] + (1 if STATE['phase'] in ('reveal','finished') else 0)
 
 def score(p):
-    return sum(int(a.get('correct',False)) for r,a in p['answers'].items() if int(r)<published_count())
+    return sum(points(a) for r,a in p['answers'].items() if int(r)<published_count())
 
 def board():
     ordered=sorted(STATE['players'].values(),key=lambda p:(-score(p),p['name'].casefold()))
@@ -95,22 +147,29 @@ def board():
 
 def view(role, token=''):
     phase=STATE['phase']; idx=STATE['round']; players=STATE['players']
+    tastes=STATE['rounds'][idx]['tastes'] if idx>=0 else []
     out={'game':STATE['game'],'phase':phase,'round':idx+1,'total':len(STATE['rounds']),
-         'count':len(players),'answered':sum(bool(current_answer(p).get('text')) for p in players.values()),
+         'taste_count':len(tastes),'max_points':sum(len(r['tastes']) for r in STATE['rounds']),
+         'count':len(players),'answered':sum(bool(current_answer(p)) for p in players.values()),
          'board':board(),'join_urls':network_urls()}
     out['join_url']=STATE.get('join_url') if STATE.get('join_url') in out['join_urls'] else out['join_urls'][0]
     if phase in ('reveal','finished') and idx>=0:
-        out['flavor']=STATE['rounds'][idx]['flavor']
-        out['correct_count']=sum(bool(current_answer(p).get('correct')) for p in players.values())
+        out['flavors']=[t['flavor'] for t in tastes]
+        out['flavor']=' et '.join(out['flavors'])
     if role=='admin':
         out['rounds']=copy.deepcopy(STATE['rounds'])
-        out['players']=[{'id':k,'name':p['name'],'score':score(p),'answer':current_answer(p).get('text',''),
-                         'correct':bool(current_answer(p).get('correct'))} for k,p in players.items()]
+        out['players']=[{'id':k,'name':p['name'],'score':score(p),'submitted':bool(current_answer(p)),
+                         'entries':copy.deepcopy(current_answer(p).get('entries',[])),
+                         'round_points':points(current_answer(p))} for k,p in players.items()]
+        out['pending']=sum(x['status']=='review' for p in out['players'] for x in p['entries'])
     if role=='player':
         p=players.get(token)
-        out['me']=None if p is None else {'name':p['name'],'score':score(p),'answer':current_answer(p).get('text','')}
+        a=current_answer(p) if p else {}
+        out['me']=None if p is None else {'name':p['name'],'score':score(p),'submitted':bool(a),
+                     'answers':[x['text'] for x in a.get('entries',[])]}
         if p is not None and phase in ('reveal','finished'):
-            out['me']['correct']=bool(current_answer(p).get('correct'))
+            out['me']['round_points']=points(a)
+            out['me']['results']=[{'text':x['text'],'correct':x.get('target') is not None} for x in a.get('entries',[])]
     return out
 
 class BadRequest(Exception): pass
@@ -134,9 +193,15 @@ def player_action(action,data):
         require(p is not None,'Rejoins la partie à nouveau.')
         require(phase=='open','Les réponses sont fermées.')
         require(data.get('round')==STATE['round']+1,'Cette manche a changé. Réessaie.')
-        answer=str(data.get('answer','')).strip()
-        require(1<=len(answer)<=100 and bool(norm(answer)), 'Entre un goût de 1 à 100 caractères.')
-        p['answers'][str(STATE['round'])]={'text':answer,'correct':False}
+        tastes=STATE['rounds'][STATE['round']]['tastes']
+        raw=data.get('answers')
+        require(isinstance(raw,list) and len(raw)==len(tastes),'Nombre de réponses incorrect.')
+        require(all(isinstance(x,str) and len(x)<=100 for x in raw),'Chaque réponse doit contenir au maximum 100 caractères.')
+        texts=[x.strip() for x in raw]
+        require(any(norm(x) for x in texts),'Entre au moins une réponse.')
+        previous=current_answer(p)
+        if not previous or [x['text'] for x in previous['entries']]!=texts:
+            p['answers'][str(STATE['round'])]={'entries':grade(texts,tastes)}
         return {'state':view('player',token)}
     raise BadRequest('Action inconnue.')
 
@@ -151,32 +216,41 @@ def admin_action(action,data):
         rounds=[]
         for r in raw:
             require(isinstance(r,dict),'Manche invalide.')
-            flavor=str(r.get('flavor','')).strip()
-            require(len(flavor)<=100,'Goût trop long.')
-            aliases=r.get('aliases',[])
-            require(isinstance(aliases,list) and len(aliases)<=30,'Trop de variantes.')
-            rounds.append({'flavor':flavor,'aliases':[str(a).strip()[:100] for a in aliases if str(a).strip()]})
+            tastes=r.get('tastes')
+            require(isinstance(tastes,list) and 1<=len(tastes)<=10,'Prévois 1 à 10 goûts par chips.')
+            parsed=[]
+            for t in tastes:
+                require(isinstance(t,dict),'Goût invalide.')
+                flavor=str(t.get('flavor','')).strip()
+                require(len(flavor)<=100,'Goût trop long.')
+                aliases=t.get('aliases',[])
+                require(isinstance(aliases,list) and len(aliases)<=30,'30 synonymes maximum par goût.')
+                parsed.append({'flavor':flavor,'aliases':[str(a).strip()[:100] for a in aliases if str(a).strip()]})
+            rounds.append({'tastes':parsed})
         STATE['rounds']=rounds
     elif action=='start':
         require(phase=='lobby','La partie est déjà lancée.')
-        require(all(norm(r['flavor']) for r in STATE['rounds']),'Renseigne tous les goûts avant de commencer.')
+        require(all(norm(t['flavor']) for r in STATE['rounds'] for t in r['tastes']),'Renseigne tous les goûts avant de commencer.')
+        for r in STATE['rounds']:
+            names=[norm(t['flavor']) for t in r['tastes']]
+            require(len(set(names))==len(names),'Deux goûts identiques dans une même manche.')
         require(bool(STATE['players']),'Attends au moins un joueur.')
         STATE['round']=0; STATE['phase']='open'
     elif action=='close':
         require(phase=='open','La manche n’est pas ouverte.')
-        r=STATE['rounds'][STATE['round']]; accepted={norm(x) for x in [r['flavor']]+r['aliases'] if norm(x)}
-        for p in STATE['players'].values():
-            a=current_answer(p)
-            if a: a['correct']=norm(a['text']) in accepted
         STATE['phase']='review'
     elif action=='judge':
-        require(phase=='review','La correction est uniquement possible avant la révélation.')
+        require(phase in ('open','review'),'La correction est possible avant la révélation.')
         p=STATE['players'].get(str(data.get('id',''))); require(p is not None,'Joueur inconnu.')
-        a=current_answer(p); require(bool(a.get('text')),'Ce joueur n’a pas répondu.')
-        require(isinstance(data.get('correct'),bool),'Correction invalide.')
-        a['correct']=data['correct']
+        entries=current_answer(p).get('entries',[])
+        i=data.get('index'); target=data.get('target')
+        require(type(i) is int and 0<=i<len(entries) and bool(norm(entries[i]['text'])),'Réponse invalide.')
+        require(target is None or (type(target) is int and 0<=target<len(STATE['rounds'][STATE['round']]['tastes'])),'Goût invalide.')
+        require(target is None or not any(j!=i and x.get('target')==target for j,x in enumerate(entries)),'Ce goût est déjà crédité pour ce joueur. Corrige d’abord l’autre réponse.')
+        entries[i].update(target=target,status='manual' if target is not None else 'rejected')
     elif action=='reveal':
         require(phase=='review','Clôture et corrige la manche avant de révéler.')
+        require(not any(x['status']=='review' for p in STATE['players'].values() for x in current_answer(p).get('entries',[])),'Décide d’abord des réponses à vérifier.')
         STATE['phase']='reveal'
     elif action=='next':
         require(phase=='reveal','Révèle le résultat avant de continuer.')
