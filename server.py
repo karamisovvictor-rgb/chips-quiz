@@ -192,6 +192,10 @@ def admin_action(action,data):
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,format,*args): pass
+    def log_request(self, code='-', size='-'):
+        path=urlparse(self.path).path
+        if path in ('/organisateur','/api/admin') and (path=='/organisateur' or str(code)!='200' or self.command=='POST'):
+            print(f'Organisateur: {self.command} {path} -> {code}', flush=True)
     def admin_ok(self):
         if not ADMIN_PASSWORD: return False
         auth=self.headers.get('Authorization','')
