@@ -217,14 +217,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/':
             self.send_response(302); self.send_header('Location','/joueur'); self.send_header('Content-Length','0'); self.end_headers(); return
         if path=='/health': self.send_data({'ok':True}); return
-        if path=='/organisateur' and not self.admin_ok(): self.challenge(); return
+        if path=='/organisateur/':
+            self.send_response(302); self.send_header('Location','/organisateur'); self.send_header('Content-Length','0'); self.end_headers(); return
         if path in ('/organisateur','/joueur','/projection'):
             self.send_data((ROOT/'web'/'index.html').read_bytes(),'text/html; charset=utf-8'); return
         if path in ('/app.js','/style.css'):
             self.send_data((ROOT/'web'/path[1:]).read_bytes(),'text/javascript; charset=utf-8' if path.endswith('.js') else 'text/css; charset=utf-8'); return
         if path in ('/api/admin','/api/player','/api/projector'):
             role=path.split('/')[-1]
-            if role=='admin' and not self.admin_ok(): self.challenge(); return
+            if role=='admin' and not self.admin_ok(): self.send_data({'error':'Identifiant ou mot de passe incorrect.'},status=401); return
             with LOCK: data=view(role,q.get('token',[''])[0])
             self.send_data(data); return
         if path=='/qr.svg':
@@ -239,7 +240,7 @@ class Handler(BaseHTTPRequestHandler):
         path=urlparse(self.path).path
         if path not in ('/api/admin','/api/player'):
             self.send_data({'error':'Page introuvable.'},status=404); return
-        if path=='/api/admin' and not self.admin_ok(): self.challenge(); return
+        if path=='/api/admin' and not self.admin_ok(): self.send_data({'error':'Identifiant ou mot de passe incorrect.'},status=401); return
         # JSON obligatoire, et origine locale identique pour bloquer les requêtes cross-site.
         origin=self.headers.get('Origin'); host=self.headers.get('Host','')
         if origin and origin!=(PUBLIC_URL or f'http://{host}'):
