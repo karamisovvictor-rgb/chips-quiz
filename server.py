@@ -245,6 +245,7 @@ def admin_action(action,data):
         entries=current_answer(p).get('entries',[])
         i=data.get('index'); target=data.get('target')
         require(type(i) is int and 0<=i<len(entries) and bool(norm(entries[i]['text'])),'Réponse invalide.')
+        require(data.get('text')==entries[i]['text'] and data.get('round')==STATE['round']+1,'La réponse ou la manche a changé. Vérifie à nouveau.')
         require(target is None or (type(target) is int and 0<=target<len(STATE['rounds'][STATE['round']]['tastes'])),'Goût invalide.')
         require(target is None or not any(j!=i and x.get('target')==target for j,x in enumerate(entries)),'Ce goût est déjà crédité pour ce joueur. Corrige d’abord l’autre réponse.')
         entries[i].update(target=target,status='manual' if target is not None else 'rejected')
@@ -326,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
         if not self.headers.get('Content-Type','').startswith('application/json'):
             self.send_data({'error':'Format JSON requis.'},status=415); return
         try:
-            size=int(self.headers.get('Content-Length','0')); require(0<size<=65536,'Requête trop grande.')
+            size=int(self.headers.get('Content-Length','0')); require(0<size<=2097152,'Requête trop grande.')
             data=json.loads(self.rfile.read(size)); require(isinstance(data,dict),'Requête invalide.')
             with LOCK:
                 before=copy.deepcopy(STATE)
